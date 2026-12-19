@@ -1,0 +1,15 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+html {
+  scroll-behavior: smooth;
+}
+
+body {
+  @apply bg-white text-ink-900 antialiased;
+}
+
+.input {
+  @apply w-full rounded-lg border border-ink-900/15 px-3 py-2 text-sm outline-none focus:border-trok-500 focus:ring-2 focus:ring-trok-500/20;
+}

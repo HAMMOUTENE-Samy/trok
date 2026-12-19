@@ -1,0 +1,522 @@
+// Trok — schéma de base de données
+// Choix : PostgreSQL + Prisma. Voir README pour les instructions de création de base.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ---------- ENUMS ----------
+
+enum Role {
+  USER
+  MODERATOR
+  ADMIN
+}
+
+enum ListingStatus {
+  ACTIVE
+  IN_TRADE
+  TRADED
+  ARCHIVED
+  HIDDEN // masquée par la modération
+}
+
+enum ListingCondition {
+  NEUF
+  TRES_BON_ETAT
+  BON_ETAT
+  ETAT_CORRECT
+  POUR_PIECES
+}
+
+enum TradeStatus {
+  PROPOSED
+  COUNTERED
+  ACCEPTED
+  DECLINED
+  MEETING_PENDING
+  AWAITING_CONFIRMATION
+  COMPLETED
+  CANCELLED
+}
+
+enum ExchangeMode {
+  IN_PERSON
+  PICKUP_POINT
+}
+
+enum PickupTradeStatus {
+  ACCEPTED
+  DROPOFF_A_PENDING
+  DROPOFF_A_CONFIRMED
+  DROPOFF_B_PENDING
+  DROPOFF_B_CONFIRMED
+  IN_TRANSIT
+  READY_FOR_PICKUP
+  PICKED_UP
+  COMPLETED
+}
+
+enum ReportReason {
+  ARNAQUE
+  FAUX_PROFIL
+  ANNONCE_TROMPEUSE
+  OBJET_INTERDIT
+  COMPORTEMENT_INAPPROPRIE
+  SPAM
+  HARCELEMENT
+  AUTRE
+}
+
+enum ReportStatus {
+  OPEN
+  IN_REVIEW
+  RESOLVED
+  DISMISSED
+}
+
+enum ReportPriority {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+enum SubscriptionStatus {
+  ACTIVE
+  PAST_DUE
+  CANCELED
+  INCOMPLETE
+  TRIALING
+}
+
+enum BoostStatus {
+  PENDING_PAYMENT
+  ACTIVE
+  EXPIRED
+  CANCELED
+}
+
+enum NotificationType {
+  NEW_PROPOSAL
+  COUNTER_PROPOSAL
+  PROPOSAL_ACCEPTED
+  PROPOSAL_DECLINED
+  NEW_MESSAGE
+  MATCH_FOUND
+  MEETING_REMINDER
+  TRADE_COMPLETED
+  NEW_REVIEW
+  LISTING_EXPIRING
+  SUBSCRIPTION_UPDATE
+  PAYMENT_UPDATE
+}
+
+enum AdminActionType {
+  USER_SUSPENDED
+  USER_BANNED
+  USER_RESTORED
+  LISTING_HIDDEN
+  LISTING_DELETED
+  LISTING_RESTORED
+  REPORT_RESOLVED
+  REPORT_DISMISSED
+}
+
+// ---------- MODELS ----------
+
+model User {
+  id              String    @id @default(cuid())
+  email           String    @unique
+  emailVerifiedAt DateTime?
+  passwordHash    String
+  role            Role      @default(USER)
+  suspendedAt     DateTime?
+  bannedAt        DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  profile          Profile?
+  listings         Listing[]
+  favorites        Favorite[]
+  sentOffers       TradeOffer[]      @relation("OffersSent")
+  tradesAsA        Trade[]           @relation("TradeUserA")
+  tradesAsB        Trade[]           @relation("TradeUserB")
+  messages         TradeMessage[]
+  reviewsWritten   Review[]          @relation("ReviewAuthor")
+  reviewsReceived  Review[]          @relation("ReviewTarget")
+  reportsFiled     Report[]          @relation("ReportAuthor")
+  reportsReceived  Report[]          @relation("ReportTarget")
+  notifications    Notification[]
+  subscription     Subscription?
+  boosts           Boost[]
+  savedSearches     SavedSearch[]
+  adminActionsTaken AdminAction[]    @relation("AdminActor")
+  blockedByMe       Block[]          @relation("Blocker")
+  blockedMe         Block[]          @relation("Blocked")
+  tradeConfirmations TradeConfirmation[]
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+
+  @@index([email])
+}
+
+model Profile {
+  id             String   @id @default(cuid())
+  userId         String   @unique
+  user           User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  displayName    String
+  avatarUrl      String?
+  locationLabel  String? // zone générale, jamais l'adresse exacte
+  latitude       Float?
+  longitude      Float?
+  bio            String?
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  // Champs de réputation dénormalisés pour affichage rapide (recalculés à chaque avis)
+  ratingAverage    Float @default(0)
+  ratingCount      Int   @default(0)
+  tradesCompleted  Int   @default(0)
+  confirmationRate Float @default(0) // % d'échanges confirmés
+}
+
+// §10/§25 de la correction : tokens à usage unique, expirants, stockés sous forme HACHÉE
+// (jamais en clair) — seul le hash est comparé côté serveur lors de la vérification.
+model EmailVerificationToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+model PasswordResetToken {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String   @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
+}
+
+// Idempotence des webhooks Stripe (§13) : chaque event.id Stripe n'est traité qu'une fois.
+model StripeWebhookEvent {
+  id          String   @id @default(cuid())
+  stripeEventId String @unique
+  type        String
+  processedAt DateTime @default(now())
+}
+
+model Category {
+  id       String     @id @default(cuid())
+  name     String     @unique
+  slug     String     @unique
+  parentId String?
+  parent   Category?  @relation("CategoryTree", fields: [parentId], references: [id])
+  children Category[] @relation("CategoryTree")
+  listings Listing[]
+}
+
+model Listing {
+  id           String            @id @default(cuid())
+  ownerId      String
+  owner        User              @relation(fields: [ownerId], references: [id], onDelete: Cascade)
+  title        String
+  description  String
+  categoryId   String
+  category     Category          @relation(fields: [categoryId], references: [id])
+  brand        String?
+  model        String?
+  condition    ListingCondition
+  status       ListingStatus     @default(ACTIVE)
+  locationLabel String?
+  latitude     Float?
+  longitude    Float?
+  wantedTags   String[]          // ce que l'utilisateur recherche en échange (mots-clés)
+  isPublic     Boolean           @default(true) // indexable/SEO si true
+  createdAt    DateTime          @default(now())
+  updatedAt    DateTime          @updatedAt
+  archivedAt   DateTime?
+
+  images      ListingImage[]
+  favorites   Favorite[]
+  offersMade  TradeOffer[]       @relation("OfferListingsGiven")
+  offersWanted TradeOffer[]      @relation("OfferListingsRequested")
+  boosts      Boost[]
+  reports     Report[]
+  savedSearchMatches SavedSearch[] @relation("SavedSearchMatches")
+
+  @@index([ownerId])
+  @@index([categoryId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model ListingImage {
+  id        String  @id @default(cuid())
+  listingId String
+  listing   Listing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  url       String
+  position  Int     @default(0)
+  isPrimary Boolean @default(false)
+
+  @@index([listingId])
+}
+
+model Favorite {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  listingId String
+  listing   Listing  @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@unique([userId, listingId])
+}
+
+// Une "TradeOffer" est une proposition ponctuelle (proposition initiale ou contre-proposition)
+model TradeOffer {
+  id            String   @id @default(cuid())
+  tradeId       String
+  trade         Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  proposedById  String
+  proposedBy    User     @relation("OffersSent", fields: [proposedById], references: [id])
+  givenListings    Listing[] @relation("OfferListingsGiven")
+  requestedListings Listing[] @relation("OfferListingsRequested")
+  note          String?
+  createdAt     DateTime @default(now())
+
+  @@index([tradeId])
+}
+
+// Un "Trade" représente le fil complet d'un échange entre deux utilisateurs, de la proposition à la confirmation
+model Trade {
+  id            String       @id @default(cuid())
+  userAId       String
+  userA         User         @relation("TradeUserA", fields: [userAId], references: [id])
+  userBId       String
+  userB         User         @relation("TradeUserB", fields: [userBId], references: [id])
+  status        TradeStatus  @default(PROPOSED)
+  exchangeMode  ExchangeMode?
+  createdAt     DateTime     @default(now())
+  updatedAt     DateTime     @updatedAt
+  completedAt   DateTime?
+  cancelledAt   DateTime?
+
+  offers        TradeOffer[]
+  messages      TradeMessage[]
+  meeting       Meeting?
+  pickup        PickupTrade?
+  reviews       Review[]
+  confirmations TradeConfirmation[]
+
+  @@index([userAId])
+  @@index([userBId])
+  @@index([status])
+}
+
+// Correction critique n°1 : chaque participant ne peut confirmer qu'une seule fois
+// (contrainte unique tradeId+userId). Le Trade ne passe à COMPLETED que lorsque LES
+// DEUX confirmations existent — jamais sur la base d'une seule confirmation répétée.
+model TradeConfirmation {
+  id          String   @id @default(cuid())
+  tradeId     String
+  trade       Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  confirmedAt DateTime @default(now())
+  createdAt   DateTime @default(now())
+
+  @@unique([tradeId, userId])
+  @@index([tradeId])
+}
+
+model TradeMessage {
+  id        String   @id @default(cuid())
+  tradeId   String
+  trade     Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  senderId  String
+  sender    User     @relation(fields: [senderId], references: [id])
+  content   String
+  readAt    DateTime?
+  createdAt DateTime @default(now())
+
+  @@index([tradeId])
+}
+
+model Meeting {
+  id            String   @id @default(cuid())
+  tradeId       String   @unique
+  trade         Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  scheduledAt   DateTime?
+  locationLabel String? // libellé du lieu public recommandé (pas d'adresse privée)
+  pickupPointId String?
+  pickupPoint   PickupPoint? @relation(fields: [pickupPointId], references: [id])
+  createdAt     DateTime @default(now())
+}
+
+// Suivi dédié quand le mode d'échange est un point relais (voir PickupTradeStatus)
+model PickupTrade {
+  id             String            @id @default(cuid())
+  tradeId        String            @unique
+  trade          Trade             @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  status         PickupTradeStatus @default(ACCEPTED)
+  pointAId       String?
+  pointA         PickupPoint?      @relation("PointA", fields: [pointAId], references: [id])
+  pointBId       String?
+  pointB         PickupPoint?      @relation("PointB", fields: [pointBId], references: [id])
+  isSimulated    Boolean           @default(true) // true tant qu'aucun partenaire logistique réel n'est intégré
+  createdAt      DateTime          @default(now())
+  updatedAt      DateTime          @updatedAt
+}
+
+model PickupPoint {
+  id            String   @id @default(cuid())
+  name          String
+  address       String
+  latitude      Float
+  longitude     Float
+  hours         String?
+  partnerRef    String? // identifiant côté partenaire logistique, une fois intégré
+  meetings      Meeting[]
+  pickupsAsA    PickupTrade[] @relation("PointA")
+  pickupsAsB    PickupTrade[] @relation("PointB")
+}
+
+model Review {
+  id            String   @id @default(cuid())
+  tradeId       String
+  trade         Trade    @relation(fields: [tradeId], references: [id], onDelete: Cascade)
+  authorId      String
+  author        User     @relation("ReviewAuthor", fields: [authorId], references: [id])
+  targetId      String
+  target        User     @relation("ReviewTarget", fields: [targetId], references: [id])
+  communication Int // 1-5
+  punctuality   Int // 1-5
+  itemAccuracy  Int // 1-5
+  respect       Int // 1-5
+  comment       String?
+  createdAt     DateTime @default(now())
+
+  @@unique([tradeId, authorId]) // un seul avis par auteur et par échange
+  @@index([targetId])
+}
+
+model Report {
+  id          String         @id @default(cuid())
+  authorId    String
+  author      User           @relation("ReportAuthor", fields: [authorId], references: [id])
+  targetUserId String?
+  targetUser  User?          @relation("ReportTarget", fields: [targetUserId], references: [id])
+  listingId   String?
+  listing     Listing?       @relation(fields: [listingId], references: [id])
+  reason      ReportReason
+  details     String?
+  status      ReportStatus   @default(OPEN)
+  priority    ReportPriority @default(MEDIUM)
+  decision    String?
+  createdAt   DateTime       @default(now())
+  resolvedAt  DateTime?
+
+  @@index([status])
+  @@index([targetUserId])
+  @@index([listingId])
+}
+
+model Notification {
+  id        String            @id @default(cuid())
+  userId    String
+  user      User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+  type      NotificationType
+  payload   Json
+  readAt    DateTime?
+  createdAt DateTime          @default(now())
+
+  @@index([userId])
+}
+
+model Subscription {
+  id                   String             @id @default(cuid())
+  userId               String             @unique
+  user                 User               @relation(fields: [userId], references: [id], onDelete: Cascade)
+  stripeCustomerId     String?
+  stripeSubscriptionId String?
+  status               SubscriptionStatus @default(INCOMPLETE)
+  currentPeriodEnd     DateTime?
+  cancelAtPeriodEnd    Boolean            @default(false)
+  createdAt            DateTime           @default(now())
+  updatedAt            DateTime           @updatedAt
+}
+
+model Boost {
+  id              String      @id @default(cuid())
+  listingId       String
+  listing         Listing     @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  purchasedById   String
+  purchasedBy     User        @relation(fields: [purchasedById], references: [id])
+  status          BoostStatus @default(PENDING_PAYMENT)
+  stripePaymentId String?
+  startsAt        DateTime?
+  endsAt          DateTime?
+  createdAt       DateTime    @default(now())
+
+  @@index([listingId])
+  @@index([status])
+}
+
+model SavedSearch {
+  id        String     @id @default(cuid())
+  userId    String
+  user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  keywords  String
+  categoryId String?
+  locationLabel String?
+  radiusKm  Int?
+  createdAt DateTime   @default(now())
+  matches   Listing[]  @relation("SavedSearchMatches")
+
+  @@index([userId])
+}
+
+model Block {
+  id          String   @id @default(cuid())
+  blockerId   String
+  blocker     User     @relation("Blocker", fields: [blockerId], references: [id], onDelete: Cascade)
+  blockedId   String
+  blocked     User     @relation("Blocked", fields: [blockedId], references: [id], onDelete: Cascade)
+  createdAt   DateTime @default(now())
+
+  @@unique([blockerId, blockedId])
+}
+
+model ForbiddenKeyword {
+  id        String   @id @default(cuid())
+  keyword   String   @unique
+  createdAt DateTime @default(now())
+}
+
+model AdminAction {
+  id          String          @id @default(cuid())
+  actorId     String
+  actor       User            @relation("AdminActor", fields: [actorId], references: [id])
+  type        AdminActionType
+  targetType  String // "user" | "listing" | "report"
+  targetId    String
+  reason      String?
+  createdAt   DateTime        @default(now())
+
+  @@index([targetType, targetId])
+}
