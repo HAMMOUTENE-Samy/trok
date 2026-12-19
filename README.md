@@ -443,3 +443,5 @@ trok/
 - Les échanges circulaires (A→B→C→A) ne sont pas implémentés (priorité 4).
 - La cartographie a son architecture prête (`NEXT_PUBLIC_MAPS_PROVIDER`) mais aucun fournisseur
   n'est branché par défaut.
+#   t r o k  
+ 
